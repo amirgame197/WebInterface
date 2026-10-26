@@ -96,6 +96,8 @@ Once the configuration is done, the interface can be launched simply by running 
     Type=simple
     Restart=on-failure
     RestartSec=5s
+    TimeoutStopSec=10s
+    KillSignal=SIGINT
     WorkingDirectory=/PATH/TO/PROCESS
     ExecStart=python3 WebInterface/server.py
 

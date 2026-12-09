@@ -15,8 +15,7 @@ THEME_COLORS = {
     'selection':  "#d4a57440", # ? THEME_SELECTION
 }
 
-USERNAME = "admin"
-PASSWORD = "admin"
+DB_NAME = "Interface.db" # ? The name of the database file used by the interface and DBMOD, better not to change this value unless required
 AUTH_RPM = 30 # ? The maximum amount of requests-per-minute for authentication requests
 
 # # #################### Server settings ###########################################################
@@ -33,4 +32,5 @@ LISTEN_PORT = 0000
 PROCESS_CMD = "python3 ./example_process.py"
 PROCESS_WORKING_DIR = ""
 
-PROCESS_MAX_LINES = 500
+PROCESS_MAX_LINES = 500 # ? Maximum amount of lines to store in memory buffer
+PROCESS_MAX_LINES_DB_LOGS = 5000 # ? Maximum amount of lines to store in the database logs table (persistent)

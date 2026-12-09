@@ -1,5 +1,6 @@
 gevent-websocket
 Flask-SocketIO
 python-dotenv
+argon2-cffi
 gevent
 Flask

@@ -3,11 +3,14 @@ from gevent import monkey; monkey.patch_all()
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, disconnect
 from geventwebsocket.handler import WebSocketHandler
+from argon2.exceptions import VerificationError
 from datetime import datetime, timedelta
 from gevent.pywsgi import WSGIServer
+from argon2 import PasswordHasher
 from collections import deque
 from gevent.pool import Pool
 from html import escape
+import DatabaseHandler
 from config import *
 import subprocess
 import threading
@@ -24,10 +27,12 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode="gevent", max_size
 
 authenticated_sessions = {}
 session_lock = threading.Lock()
+password_hasher = PasswordHasher()
 ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 
 ip_rpms = {} # # {ip: rpm}
 ip_rpms_lock = threading.Lock()
+db_lock = threading.RLock()
 
 # ? Pool to manage greenlets
 green_pool = Pool(1000)
@@ -41,7 +46,9 @@ _process_stop_requested = False
 def check_auth(username, password):
     """Verify username and password
     """
-    return username == USERNAME and password == PASSWORD
+    with db_lock:
+        pass_hash = DatabaseHandler.get_db(DB_NAME, "users", username).get("passhash", "")
+    return verify_password(password, pass_hash)
 
 
 def get_client_ip():
@@ -99,6 +106,36 @@ def reset_rpm():
             ip_rpms.clear()
 
 
+def verify_password(password, stored_hash):
+    """Simply verify a password against a stored hash using Argon2
+    """
+    try:
+        return password_hasher.verify(stored_hash, password)
+    except VerificationError:
+        return False
+
+
+def add_logs(content):
+    """Simply add the content to both the in-memory buffer and the database logs table
+    """
+    process_log_buffer.append(content)
+
+    if not PROCESS_MAX_LINES_DB_LOGS:
+        return
+
+    with db_lock:
+        conn = DatabaseHandler.get_db_connection(DB_NAME)
+        with conn:
+            conn.execute(
+                "INSERT INTO logs (content, date) VALUES (?, ?)",
+                (content, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            conn.execute(
+                "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?)",
+                (PROCESS_MAX_LINES_DB_LOGS,),
+            )
+
+
 def start_process():
     """Start the configured process if not running
     """
@@ -146,7 +183,7 @@ def start_process():
 
                     line = raw.rstrip('\n')
                     if line:
-                        process_log_buffer.append(ansi_escape.sub('', line))
+                        add_logs(ansi_escape.sub('', line))
                         # ? Broadcast line to authenticated clients
                         try:
                             socketio.emit('process_output', {'process_output': ansi_escape.sub('', line)})
@@ -169,7 +206,7 @@ def start_process():
                     pass
 
                 socketio.emit('process_output', {'process_output': f'<font color="#ad3737">[INTERFACE] Process terminated (exitcode={exitcode})</font>'})
-                process_log_buffer.append(f'<font color="#ad3737">[INTERFACE] Process terminated (exitcode={exitcode})</font>')
+                add_logs(f'<font color="#ad3737">[INTERFACE] Process terminated (exitcode={exitcode})</font>')
                 print("[PROCESS] Reader thread exiting", flush=True)
 
         process_reader_thread = threading.Thread(target=_reader, daemon=True)
@@ -350,7 +387,7 @@ def on_execute_command(data):
             try:
                 # ? Write command and flush
                 command_output = '<span class="prompt-prefix">$</span> ' + escape(cmd)
-                process_log_buffer.append(command_output)
+                add_logs(command_output)
                 socketio.emit('process_output', {'process_output': command_output})
 
                 process.stdin.write(cmd + "\n")
@@ -374,17 +411,17 @@ def handle_restart_process():
     update_session(ip)
 
     socketio.emit('process_output', {'process_output': '<font color="#f0ad4e">[INTERFACE] Restart requested...</font>'})
-    process_log_buffer.append('<font color="#f0ad4e">[INTERFACE] Restart requested...</font>')
+    add_logs('<font color="#f0ad4e">[INTERFACE] Restart requested...</font>')
 
     stopped, exitcode = kill_process()
     socketio.emit('process_output', {'process_output': f'<font color="#ad3737">[INTERFACE] Process stopped for restart (exitcode={exitcode})</font>'})
-    process_log_buffer.append(f'<font color="#ad3737">[INTERFACE] Process stopped for restart (exitcode={exitcode})</font>')
+    add_logs(f'<font color="#ad3737">[INTERFACE] Process stopped for restart (exitcode={exitcode})</font>')
 
     # ? Small pause to let things settle, then start
     time.sleep(1)
     start_process()
     socketio.emit('process_output', {'process_output': '<font color="#039b16">[INTERFACE] Process restarted.</font>'})
-    process_log_buffer.append('<font color="#039b16">[INTERFACE] Process restarted.</font>')
+    add_logs('<font color="#039b16">[INTERFACE] Process restarted.</font>')
 
 
 @socketio.on('shutdown_process')
@@ -398,15 +435,24 @@ def handle_shutdown_process():
     update_session(ip)
 
     socketio.emit('process_output', {'process_output': '<font color="#f0ad4e">[INTERFACE] Shutdown requested...</font>'})
-    process_log_buffer.append('<font color="#f0ad4e">[INTERFACE] Shutdown requested...</font>')
+    add_logs('<font color="#f0ad4e">[INTERFACE] Shutdown requested...</font>')
 
     stopped, exitcode = kill_process()
     inactive_msg = f'<font color="#ad3737">[INTERFACE] Process is inactive (exitcode={exitcode}). Please restart (reboot cmd) to run it.</font>'
     socketio.emit('process_output', {'process_output': inactive_msg})
-    process_log_buffer.append(inactive_msg)
+    add_logs(inactive_msg)
 
 if __name__ == '__main__':
-    start_process()
-    green_pool.spawn(reset_rpm)
-    print(f"wsgi starting up on http://{LISTEN_IP}:{LISTEN_PORT}", flush=True)
-    WSGIServer((LISTEN_IP, LISTEN_PORT), app, handler_class=WebSocketHandler).serve_forever()
+    try:
+        if PROCESS_MAX_LINES_DB_LOGS > 0:
+            with db_lock:
+                DatabaseHandler.get_db(DB_NAME, "logs", 0)
+        # ? Fire up the db and ensure the tables exist
+        
+        start_process()
+        green_pool.spawn(reset_rpm)
+        print(f"wsgi starting up on http://{LISTEN_IP}:{LISTEN_PORT}", flush=True)
+        WSGIServer((LISTEN_IP, LISTEN_PORT), app, handler_class=WebSocketHandler).serve_forever()
+
+    finally:
+        DatabaseHandler.close_all_db_connections()
